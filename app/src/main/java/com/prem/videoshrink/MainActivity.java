@@ -32,9 +32,31 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.android.billingclient.api.AcknowledgePurchaseParams;
+import com.android.billingclient.api.BillingClient;
+import com.android.billingclient.api.BillingClientStateListener;
+import com.android.billingclient.api.BillingFlowParams;
+import com.android.billingclient.api.BillingResult;
+import com.android.billingclient.api.PendingPurchasesParams;
+import com.android.billingclient.api.ProductDetails;
+import com.android.billingclient.api.Purchase;
+import com.android.billingclient.api.QueryProductDetailsParams;
+import com.android.billingclient.api.QueryPurchasesParams;
+import com.google.android.gms.ads.AdError;
+import com.google.android.gms.ads.AdRequest;
+import com.google.android.gms.ads.AdSize;
+import com.google.android.gms.ads.AdView;
+import com.google.android.gms.ads.FullScreenContentCallback;
+import com.google.android.gms.ads.LoadAdError;
+import com.google.android.gms.ads.MobileAds;
+import com.google.android.gms.ads.interstitial.InterstitialAd;
+import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback;
+
 import java.io.IOException;
 import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * VideoShrink — PureStatus-style video compressor.
@@ -44,6 +66,14 @@ import java.nio.ByteBuffer;
 public class MainActivity extends Activity {
 
     private static final int REQ_PICK_VIDEO = 101;
+
+    // ASLI IDS SE BADLO — AdMob account se (ye sirf Google ke TEST ids hain)
+    private static final String ADMOB_APP_ID = "ca-app-pub-3940256099942544~3347511713";
+    private static final String BANNER_AD_UNIT_ID = "ca-app-pub-3940256099942544/6300978111";
+    private static final String INTERSTITIAL_AD_UNIT_ID = "ca-app-pub-3940256099942544/1033173712";
+    private static final String PRODUCT_ID_ADFREE = "adfree_monthly";
+    private static final String PREFS_NAME = "videoshrink_prefs";
+    private static final String PREF_ADFREE = "adfree";
 
     private TextView infoText;
     private TextView statusText;
@@ -56,6 +86,10 @@ public class MainActivity extends Activity {
     private Button shareButton;
     private Button whatsappButton;
     private Button instagramButton;
+    private AdView adView;
+    private TextView adFreeLabel;
+    private Button subscribeButton;
+    private TextView subscribeNote;
     private RadioGroup qualityGroup;
     private RadioButton highRadio;
     private RadioButton mediumRadio;
@@ -73,10 +107,38 @@ public class MainActivity extends Activity {
     private Uri outputUri;
     private long outputSize = 0;
 
+    private InterstitialAd interstitialAd;
+    private BillingClient billingClient;
+    private ProductDetails adFreeProduct;
+    private boolean isAdFree = false;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        isAdFree = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .getBoolean(PREF_ADFREE, false);
         buildUi();
+        setupAds();
+        setupBilling();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (adView != null) adView.resume();
+    }
+
+    @Override
+    protected void onPause() {
+        if (adView != null) adView.pause();
+        super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (adView != null) adView.destroy();
+        if (billingClient != null) billingClient.endConnection();
+        super.onDestroy();
     }
 
     private int dp(int v) {
@@ -192,6 +254,31 @@ public class MainActivity extends Activity {
                 "Instagram install nahi hai"));
         root.addView(instagramButton);
 
+        adFreeLabel = new TextView(this);
+        adFreeLabel.setText("AD-FREE ✓");
+        adFreeLabel.setTypeface(null, Typeface.BOLD);
+        adFreeLabel.setGravity(android.view.Gravity.CENTER);
+        adFreeLabel.setPadding(0, dp(16), 0, 0);
+        adFreeLabel.setVisibility(isAdFree ? View.VISIBLE : View.GONE);
+        root.addView(adFreeLabel);
+
+        adView = new AdView(this);
+        adView.setAdUnitId(BANNER_AD_UNIT_ID);
+        adView.setAdSize(AdSize.BANNER);
+        adView.setVisibility(isAdFree ? View.GONE : View.VISIBLE);
+        root.addView(adView);
+
+        subscribeButton = new Button(this);
+        subscribeButton.setText("Ad-Free Lo — ₹10/month");
+        subscribeButton.setVisibility(View.GONE);
+        subscribeButton.setOnClickListener(v -> buyAdFree());
+        root.addView(subscribeButton);
+
+        subscribeNote = new TextView(this);
+        subscribeNote.setGravity(android.view.Gravity.CENTER);
+        subscribeNote.setPadding(0, dp(4), 0, 0);
+        root.addView(subscribeNote);
+
         TextView footer = new TextView(this);
         footer.setText(getString(R.string.made_by));
         footer.setTextSize(13);
@@ -306,6 +393,7 @@ public class MainActivity extends Activity {
         progressBar.setProgress(0);
         statusText.setText("Shuru ho raha hai...");
         resultText.setText("");
+        if (interstitialAd == null) loadInterstitial();
     }
 
     private void viewOutput() {
@@ -381,6 +469,7 @@ public class MainActivity extends Activity {
         shareButton.setVisibility(View.VISIBLE);
         whatsappButton.setVisibility(View.VISIBLE);
         instagramButton.setVisibility(View.VISIBLE);
+        showInterstitialIfReady();
     }
 
     void onTranscodeError(String msg) {
@@ -399,6 +488,229 @@ public class MainActivity extends Activity {
         pickButton.setEnabled(true);
         statusText.setText("Cancel kar diya");
         Toast.makeText(this, "Cancel kar diya", Toast.LENGTH_SHORT).show();
+    }
+
+    // =====================================================================
+    // Ads (AdMob) + Ad-Free subscription (Google Play Billing)
+    // =====================================================================
+
+    private void setupAds() {
+        try {
+            MobileAds.initialize(this, status -> {
+            });
+            if (!isAdFree) {
+                adView.loadAd(new AdRequest.Builder().build());
+                loadInterstitial();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void loadInterstitial() {
+        if (isAdFree) return;
+        try {
+            AdRequest request = new AdRequest.Builder().build();
+            InterstitialAd.load(this, INTERSTITIAL_AD_UNIT_ID, request,
+                    new InterstitialLoadCallback(this));
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void showInterstitialIfReady() {
+        if (isAdFree) return;
+        try {
+            if (interstitialAd != null) {
+                InterstitialAd ad = interstitialAd;
+                interstitialAd = null;
+                ad.setFullScreenContentCallback(new InterstitialShowCallback(this));
+                ad.show(this);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void setupBilling() {
+        try {
+            billingClient = BillingClient.newBuilder(this)
+                    .setListener((billingResult, purchases) -> handlePurchases(purchases))
+                    .enablePendingPurchases(PendingPurchasesParams.newBuilder()
+                            .enableOneTimeProducts().build())
+                    .build();
+            billingClient.startConnection(new BillingStateListener(this));
+        } catch (Exception e) {
+            showSubscribeUnavailable();
+        }
+    }
+
+    private void queryAdFreeProduct() {
+        if (billingClient == null) return;
+        try {
+            List<QueryProductDetailsParams.Product> products = new ArrayList<>();
+            products.add(QueryProductDetailsParams.Product.newBuilder()
+                    .setProductId(PRODUCT_ID_ADFREE)
+                    .setProductType(BillingClient.ProductType.SUBS)
+                    .build());
+            QueryProductDetailsParams params = QueryProductDetailsParams.newBuilder()
+                    .setProductList(products).build();
+            billingClient.queryProductDetailsAsync(params, (billingResult, productDetailsList) -> {
+                if (billingResult.getResponseCode() == BillingClient.BillingResponseCode.OK
+                        && productDetailsList != null && !productDetailsList.isEmpty()) {
+                    adFreeProduct = productDetailsList.get(0);
+                    if (!isAdFree) subscribeButton.setVisibility(View.VISIBLE);
+                } else {
+                    showSubscribeUnavailable();
+                }
+            });
+        } catch (Exception e) {
+            showSubscribeUnavailable();
+        }
+    }
+
+    private void checkExistingPurchases() {
+        if (billingClient == null) return;
+        try {
+            billingClient.queryPurchasesAsync(
+                    QueryPurchasesParams.newBuilder()
+                            .setProductType(BillingClient.ProductType.SUBS).build(),
+                    (billingResult, purchases) -> {
+                        if (billingResult.getResponseCode()
+                                == BillingClient.BillingResponseCode.OK) {
+                            handlePurchases(purchases);
+                        }
+                    });
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void handlePurchases(List<Purchase> purchases) {
+        if (purchases == null) return;
+        for (Purchase p : purchases) {
+            if (p.getProducts().contains(PRODUCT_ID_ADFREE)
+                    && p.getPurchaseState() == Purchase.PurchaseState.PURCHASED) {
+                if (!p.isAcknowledged() && billingClient != null) {
+                    try {
+                        AcknowledgePurchaseParams params = AcknowledgePurchaseParams.newBuilder()
+                                .setPurchaseToken(p.getPurchaseToken()).build();
+                        billingClient.acknowledgePurchase(params, result -> {
+                        });
+                    } catch (Exception ignored) {
+                    }
+                }
+                setAdFree(true);
+            }
+        }
+    }
+
+    private void buyAdFree() {
+        if (billingClient == null || adFreeProduct == null) {
+            Toast.makeText(this, "Ad-free abhi uplabdh nahi hai", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            List<BillingFlowParams.ProductDetailsParams> list = new ArrayList<>();
+            list.add(BillingFlowParams.ProductDetailsParams.newBuilder()
+                    .setProductDetails(adFreeProduct)
+                    .setOfferToken(adFreeProduct.getSubscriptionOfferDetails().get(0)
+                            .getOfferToken())
+                    .build());
+            BillingFlowParams params = BillingFlowParams.newBuilder()
+                    .setProductDetailsParamsList(list).build();
+            billingClient.launchBillingFlow(this, params);
+        } catch (Exception e) {
+            Toast.makeText(this, "Kharidari shuru nahi ho payi", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void setAdFree(boolean value) {
+        isAdFree = value;
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                .putBoolean(PREF_ADFREE, value).apply();
+        runOnUiThread(() -> {
+            if (value) {
+                if (adView != null) adView.setVisibility(View.GONE);
+                if (subscribeButton != null) subscribeButton.setVisibility(View.GONE);
+                if (subscribeNote != null) subscribeNote.setText("");
+                if (adFreeLabel != null) adFreeLabel.setVisibility(View.VISIBLE);
+                interstitialAd = null;
+            }
+        });
+    }
+
+    private void showSubscribeUnavailable() {
+        runOnUiThread(() -> {
+            if (!isAdFree) {
+                if (subscribeButton != null) subscribeButton.setVisibility(View.GONE);
+                if (subscribeNote != null) subscribeNote.setText("Ad-free jald aayega");
+            }
+        });
+    }
+
+    // ---- static nested callbacks (no non-static inner classes: D8 lesson) ----
+
+    private static class InterstitialLoadCallback extends InterstitialAdLoadCallback {
+        private final WeakReference<MainActivity> activityRef;
+
+        InterstitialLoadCallback(MainActivity activity) {
+            activityRef = new WeakReference<>(activity);
+        }
+
+        @Override
+        public void onAdLoaded(InterstitialAd ad) {
+            MainActivity a = activityRef.get();
+            if (a != null) a.interstitialAd = ad;
+        }
+
+        @Override
+        public void onAdFailedToLoad(LoadAdError error) {
+            MainActivity a = activityRef.get();
+            if (a != null) a.interstitialAd = null;
+        }
+    }
+
+    private static class InterstitialShowCallback extends FullScreenContentCallback {
+        private final WeakReference<MainActivity> activityRef;
+
+        InterstitialShowCallback(MainActivity activity) {
+            activityRef = new WeakReference<>(activity);
+        }
+
+        @Override
+        public void onAdDismissedFullScreenContent() {
+            MainActivity a = activityRef.get();
+            if (a != null) a.loadInterstitial();
+        }
+
+        @Override
+        public void onAdFailedToShowFullScreenContent(AdError error) {
+            MainActivity a = activityRef.get();
+            if (a != null) a.loadInterstitial();
+        }
+    }
+
+    private static class BillingStateListener implements BillingClientStateListener {
+        private final WeakReference<MainActivity> activityRef;
+
+        BillingStateListener(MainActivity activity) {
+            activityRef = new WeakReference<>(activity);
+        }
+
+        @Override
+        public void onBillingSetupFinished(BillingResult billingResult) {
+            MainActivity a = activityRef.get();
+            if (a == null) return;
+            if (billingResult.getResponseCode() == BillingClient.BillingResponseCode.OK) {
+                a.queryAdFreeProduct();
+                a.checkExistingPurchases();
+            } else {
+                a.showSubscribeUnavailable();
+            }
+        }
+
+        @Override
+        public void onBillingServiceDisconnected() {
+            MainActivity a = activityRef.get();
+            if (a != null) a.showSubscribeUnavailable();
+        }
     }
 
     // ---- helpers ----
